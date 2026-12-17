@@ -1,4 +1,5 @@
 from storage.object import ObjectStore
+from storage.db import _range_query
 
 import aiosqlite
 
@@ -48,7 +49,22 @@ class AsyncSqliteStore(ObjectStore):
         cursor = await self.conn.execute('SELECT key FROM objects')
         async for row in cursor:
             yield row[0]
-    
+
+    async def get_range(self, key, start, end=None):
+        query, params = _range_query(start, end)
+        cursor = await self.conn.execute(query, params + (key,))
+        row = await cursor.fetchone()
+        if row is None:
+            raise KeyError(key)
+        return row[0]
+
+    async def size(self, key):
+        cursor = await self.conn.execute('SELECT length(data) FROM objects WHERE key = ?', (key,))
+        row = await cursor.fetchone()
+        if row is None:
+            raise KeyError(key)
+        return row[0]
+
     async def clear(self):
         await self.conn.execute('DELETE FROM objects')
         await self.conn.commit()

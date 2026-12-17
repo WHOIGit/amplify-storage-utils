@@ -3,7 +3,7 @@ import hashlib
 import base64
 import re
 
-from storage.object import ObjectStore
+from storage.object import ObjectStore, resolve_range
 from storage.utils import KeyTransformingStore, KeyTransformer
 
 
@@ -41,6 +41,21 @@ class FilesystemStore(ObjectStore):
         for dirpath, dirnames, filenames in os.walk(self.root_path):
             for filename in filenames:
                 yield os.path.relpath(os.path.join(dirpath, filename), self.root_path)
+
+    def get_range(self, key, start, end=None):
+        try:
+            with open(self._path(key), 'rb') as f:
+                offset, length = resolve_range(start, end, os.fstat(f.fileno()).st_size)
+                f.seek(offset)
+                return f.read(length)
+        except FileNotFoundError:
+            raise KeyError(key)
+
+    def size(self, key):
+        try:
+            return os.path.getsize(self._path(key))
+        except FileNotFoundError:
+            raise KeyError(key)
 
 
 def hashpath(key, width=2, depth=3):

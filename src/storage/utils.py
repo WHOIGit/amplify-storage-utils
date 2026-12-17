@@ -33,6 +33,12 @@ class IdentityStore(ObjectStore):
 
     def keys(self, **kwargs):
         return self.store.keys(**kwargs)
+
+    def get_range(self, key, start, end=None):
+        return self.store.get_range(key, start, end)
+
+    def size(self, key):
+        return self.store.size(key)
     
 
 class ReadonlyStore(IdentityStore):
@@ -56,6 +62,12 @@ class WriteonlyStore(IdentityStore):
         raise NotImplementedError('store is write-only')
 
     def keys(self, **kwargs):
+        raise NotImplementedError('store is write-only')
+
+    def get_range(self, key, start, end=None):
+        raise NotImplementedError('store is write-only')
+
+    def size(self, key):
         raise NotImplementedError('store is write-only')
     
 
@@ -94,6 +106,18 @@ class MirroringStore(ObjectStore):
             keys.update(child.keys(**kwargs))
         return keys
 
+    def get_range(self, key, start, end=None):
+        for child in self.children:
+            if child.exists(key):
+                return child.get_range(key, start, end)
+        raise KeyError(key)
+
+    def size(self, key):
+        for child in self.children:
+            if child.exists(key):
+                return child.size(key)
+        raise KeyError(key)
+
 
 class CachingStore(ObjectStore):
     """
@@ -126,6 +150,18 @@ class CachingStore(ObjectStore):
 
     def keys(self, **kwargs):
         return self.main_store.keys(**kwargs)
+
+    def get_range(self, key, start, end=None):
+        # a cache miss reads the range from the main store without populating
+        # the cache; only full get() calls populate it
+        if self.cache_store.exists(key):
+            return self.cache_store.get_range(key, start, end)
+        return self.main_store.get_range(key, start, end)
+
+    def size(self, key):
+        if self.cache_store.exists(key):
+            return self.cache_store.size(key)
+        return self.main_store.size(key)
 
     def clear(self, key=None):
         if key is None:
@@ -215,6 +251,14 @@ class LoggingStore(ObjectStore):
         self.logger.info(f'{self.store_name} keys')
         return self.store.keys(**kwargs)
 
+    def get_range(self, key, start, end=None):
+        self.logger.info(f'{self.store_name} get_range {key} [{start}:{"" if end is None else end}]')
+        return self.store.get_range(key, start, end)
+
+    def size(self, key):
+        self.logger.info(f'{self.store_name} size {key}')
+        return self.store.size(key)
+
 
 class ExceptionLoggingStore(LoggingStore):
 
@@ -251,6 +295,20 @@ class ExceptionLoggingStore(LoggingStore):
         except Exception as e:
             self.logger.error(f'failed to get keys: {e}')
             return []
+
+    def get_range(self, key, start, end=None):
+        try:
+            return super().get_range(key, start, end)
+        except Exception as e:
+            self.logger.error(f'failed to get_range {key}: {e}')
+            return None
+
+    def size(self, key):
+        try:
+            return super().size(key)
+        except Exception as e:
+            self.logger.error(f'failed to size {key}: {e}')
+            return None
         
 
 class DataTransformer:
@@ -334,6 +392,14 @@ class TransformingStore(ObjectStore):
 
     def keys(self, **kwargs):
         return self.store.keys(**kwargs)
+
+    def get_range(self, key, start, end=None):
+        # byte offsets into the stored (transformed) data do not correspond
+        # to offsets into the data callers put and get
+        raise NotImplementedError('byte ranges are not supported on transformed data')
+
+    def size(self, key):
+        raise NotImplementedError('size is not supported on transformed data')
 
 
 class TextEncodingStore(TransformingStore):
@@ -462,6 +528,12 @@ class KeyTransformingStore(ObjectStore):
     def get(self, key):
         return self.store.get(self.transform_key(key))
 
+    def get_range(self, key, start, end=None):
+        return self.store.get_range(self.transform_key(key), start, end)
+
+    def size(self, key):
+        return self.store.size(self.transform_key(key))
+
     def exists(self, key):
         return self.store.exists(self.transform_key(key))
 
@@ -578,6 +650,14 @@ class RegexRoutingStore(ObjectStore):
     def get(self, key):
         transformer = self._match(key)
         return self.store.get(transformer.transform_key(key))
+
+    def get_range(self, key, start, end=None):
+        transformer = self._match(key)
+        return self.store.get_range(transformer.transform_key(key), start, end)
+
+    def size(self, key):
+        transformer = self._match(key)
+        return self.store.size(transformer.transform_key(key))
 
     def exists(self, key):
         try:

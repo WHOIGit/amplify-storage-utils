@@ -6,7 +6,7 @@ This project provides an abstraction layer for object storage systems. It define
 
 ### Core
 
-The core of the project is the `ObjectStore` abstract base class defined in `object.py`. This class defines the interface that all object store implementations must adhere to. The interface includes methods for storing, retrieving, deleting, and checking the existence of objects, as well as optionally listing the keys of all objects in the store.
+The core of the project is the `ObjectStore` abstract base class defined in `object.py`. This class defines the interface that all object store implementations must adhere to. The interface includes methods for storing, retrieving, deleting, and checking the existence of objects, as well as optionally listing the keys of all objects in the store, reading byte ranges of objects, and reporting object sizes.
 
 ### Implementations
 
@@ -89,6 +89,27 @@ keys = []
 for key in store.keys():
   keys.append(key)
 ```
+
+### Byte ranges and sizes
+
+Stores that support it can read part of an object with `get_range(key, start, end=None)`, which returns the bytes in the half-open range `[start, end)`, following Python slice semantics (`data[start:end]`), and report an object's size in bytes with `size(key)`:
+
+```python
+header = store.get_range('my_object_key', 0, 1024)  # first 1024 bytes
+rest = store.get_range('my_object_key', 1024)        # from offset 1024 to the end
+footer = store.get_range('my_object_key', -8)        # last 8 bytes (suffix range)
+n = store.size('my_object_key')
+```
+
+- A range that extends past the end of the object is truncated, and a `start` at or past the end returns `b''`; bounds never raise errors.
+- A negative `start` (suffix range) cannot be combined with an explicit `end`, and `end` cannot be negative: both raise `ValueError`.
+- Both methods raise `KeyError` if the key does not exist.
+
+Only the requested bytes are read where the backend supports it: S3 and HTTP use a `Range` request (a suffix range is a single request), filesystem stores seek, Redis uses `GETRANGE`/`STRLEN` and SQLite uses `substr()`/`length()`. `DictStore` slices the in-memory object; `ZipStore` seeks within the entry (which decompresses up to the offset for compressed entries). If an HTTP server or S3 endpoint ignores the `Range` header and returns the whole object, the range is applied to the response.
+
+Pass-through and key-transforming wrappers (`IdentityStore`, `ReadonlyStore`, `LoggingStore`, `PrefixStore`, `RegexRoutingStore`, etc.) support both methods if their backing store does. `MirroringStore`/`AsyncFanoutStore` read from the first child that has the key. `CachingStore`/`AsyncCachingStore` read from the cache if the key is cached, and otherwise read the range from the main store without populating the cache.
+
+Stores where byte offsets are not meaningful, namely the data-transforming stores (`GzipStore`, `JsonStore`, `Base64Store`, etc.) and `WriteonlyStore`, raise `NotImplementedError`, as does any store that does not implement these methods. No store silently falls back to reading a whole object unless slicing in memory is its natural implementation.
 
 Some implementations, such as `SqliteStore` and `ZipStore`, are stateful and should be used as context managers:
 
