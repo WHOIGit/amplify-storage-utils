@@ -8,7 +8,7 @@ def _range_query(start, end):
     SQLite's substr() works on BLOBs, is 1-based, accepts a negative start
     for suffixes, and clamps to the bounds of the data. It returns NULL for an
     empty BLOB, hence the coalesce. """
-    check_range(start, end)
+    start, end = check_range(start, end)
     if start < 0:
         return "SELECT coalesce(substr(data, ?), x'') FROM objects WHERE key = ?", (start,)
     if end is None:

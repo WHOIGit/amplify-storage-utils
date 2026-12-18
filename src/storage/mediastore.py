@@ -3,7 +3,7 @@ import base64
 from typing import Optional
 from storage.object import ObjectStore, http_range_header, slice_range
 from storage.http import (
-    range_headers, range_response_data, size_probe_response_size, SIZE_PROBE_HEADERS,
+    get_range_with_retry, range_headers, size_probe_response_size, SIZE_PROBE_HEADERS,
 )
 
 class MediaStore(ObjectStore):
@@ -101,16 +101,23 @@ class MediaStore(ObjectStore):
             return bytes(slice_range(base64.b64decode(data["base64"]), start, end))
         if header is None:  # empty range
             return b''
-        response = httpx.get(data["presigned_get"], headers=range_headers(header), follow_redirects=True)
-        return range_response_data(response, key, start, end)
+        url = data["presigned_get"]
+        return get_range_with_retry(
+            lambda h: httpx.get(url, headers=range_headers(h), follow_redirects=True),
+            lambda: self._presigned_size(url, key),
+            key, header, start, end,
+        )
+
+    def _presigned_size(self, url, key) -> int:
+        # a presigned GET URL cannot be used for HEAD, so probe with a one-byte range
+        response = httpx.get(url, headers=SIZE_PROBE_HEADERS, follow_redirects=True)
+        return size_probe_response_size(response, key)
 
     def size(self, key) -> int:
         data = self._download_info(key)
         if data.get("base64"):
             return len(base64.b64decode(data["base64"]))
-        # a presigned GET URL cannot be used for HEAD, so probe with a one-byte range
-        response = httpx.get(data["presigned_get"], headers=SIZE_PROBE_HEADERS, follow_redirects=True)
-        return size_probe_response_size(response, key)
+        return self._presigned_size(data["presigned_get"], key)
 
     def put(self, key: str, data: bytearray):
         """Store object data with given key (pid)"""

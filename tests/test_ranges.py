@@ -77,7 +77,13 @@ def test_check_range_rejects_invalid(start, end):
         check_range(start, end)
 
 
-@pytest.mark.parametrize('start,end', [('0', None), (0, 1.5), (True, None)])
+def test_check_range_normalizes_to_int():
+    start, end = check_range(Idx(3), Idx(7))
+    assert (type(start), type(end)) == (int, int)
+    assert check_range(Idx(-3)) == (-3, None)
+
+
+@pytest.mark.parametrize('start,end', [('0', None), (0, 1.5), (True, None), (0, False)])
 def test_check_range_rejects_non_int(start, end):
     with pytest.raises(TypeError):
         check_range(start, end)
@@ -104,12 +110,15 @@ def test_base_store_raises_not_implemented():
 
 # ---------------------------------------------------------------- fakes
 
-def parse_range(header, size):
-    """Emulate RFC 9110 / S3 range handling. Returns (status, start, stop)."""
+def parse_range(header, size, reject_suffix=False):
+    """Emulate RFC 9110 / S3 range handling. Returns (status, start, stop).
+    With reject_suffix, emulate a backend that answers suffix ranges with 416."""
     m = re.fullmatch(r'bytes=(\d*)-(\d*)', header)
     assert m, header
     first, last = m.groups()
     if first == '':  # suffix range
+        if reject_suffix:
+            return 416, 0, 0
         n = int(last)
         if n == 0 or size == 0:
             return 416, 0, 0
@@ -124,9 +133,10 @@ def parse_range(header, size):
 class FakeS3Client:
     """Sync S3 client fake with S3's Range semantics."""
 
-    def __init__(self, objects, honor_range=True):
+    def __init__(self, objects, honor_range=True, reject_suffix=False):
         self.objects = objects
         self.honor_range = honor_range
+        self.reject_suffix = reject_suffix
         self.calls = []
 
     def _missing(self, op, code):
@@ -139,7 +149,7 @@ class FakeS3Client:
         data = self.objects[Key]
         if Range is None or not self.honor_range:
             return {'Body': io.BytesIO(data), 'ContentLength': len(data)}
-        status, a, b = parse_range(Range, len(data))
+        status, a, b = parse_range(Range, len(data), self.reject_suffix)
         if status == 416:
             raise self._missing('GetObject', 'InvalidRange')
         return {'Body': io.BytesIO(data[a:b]), 'ContentRange': f'bytes {a}-{b - 1}/{len(data)}'}
@@ -221,10 +231,13 @@ class FakeResponse:
 class FakeHttpServer:
     """Serves PAYLOADS at https://example.test/<key> with RFC 9110 Range handling."""
 
-    def __init__(self, objects, honor_range=True, head_content_length=True):
+    def __init__(self, objects, honor_range=True, head_content_length=True,
+                 reject_suffix=False, total_on_416=True):
         self.objects = objects
         self.honor_range = honor_range
         self.head_content_length = head_content_length
+        self.reject_suffix = reject_suffix
+        self.total_on_416 = total_on_416
         self.requests = []
 
     def _key(self, url):
@@ -238,9 +251,10 @@ class FakeHttpServer:
             return FakeResponse(404)
         if 'Range' not in headers or not self.honor_range:
             return FakeResponse(200, data)
-        status, a, b = parse_range(headers['Range'], len(data))
+        status, a, b = parse_range(headers['Range'], len(data), self.reject_suffix)
         if status == 416:
-            return FakeResponse(416, headers={'Content-Range': f'bytes */{len(data)}'})
+            h = {'Content-Range': f'bytes */{len(data)}'} if self.total_on_416 else {}
+            return FakeResponse(416, headers=h)
         return FakeResponse(206, data[a:b], {'Content-Range': f'bytes {a}-{b - 1}/{len(data)}'})
 
     def head(self, url, headers=None, follow_redirects=True):
@@ -277,6 +291,30 @@ def install_fake_http(monkeypatch, server):
 
 URL = 'https://example.test/'
 
+S3_VARIANTS = {
+    's3': {},
+    's3_ignores_range': {'honor_range': False},
+    's3_rejects_suffix': {'reject_suffix': True},
+}
+
+HTTP_VARIANTS = {
+    'http': {},
+    'http_ignores_range': {'honor_range': False},
+    'http_rejects_suffix': {'reject_suffix': True},
+    # 416 without 'bytes */N', so the size has to come from HEAD
+    'http_rejects_suffix_no_total': {'reject_suffix': True, 'total_on_416': False},
+}
+
+
+class Idx:
+    """An integer-like type that is not an int subclass (like numpy.int64)."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __index__(self):
+        return self.value
+
 
 # ---------------------------------------------------------------- sync conformance
 
@@ -296,8 +334,8 @@ def _zip_store(tmpdir, compression):
 
 @pytest.fixture(params=[
     'dict', 'sqlite', 'filesystem', 'hashdir', 'safe_filesystem',
-    'zip_stored', 'zip_deflated', 's3', 's3_ignores_range', 'redis',
-    'http', 'http_ignores_range',
+    'zip_stored', 'zip_deflated', 's3', 's3_ignores_range', 's3_rejects_suffix', 'redis',
+    'http', 'http_ignores_range', 'http_rejects_suffix', 'http_rejects_suffix_no_total',
     'identity', 'readonly', 'logging', 'prefix', 'mirroring', 'caching_miss',
     'caching_hit', 'regex_routing',
 ])
@@ -319,12 +357,12 @@ def sync_store(request):
             compression = zipfile.ZIP_STORED if kind == 'zip_stored' else zipfile.ZIP_DEFLATED
             with _zip_store(tmpdir, compression) as store:
                 yield store
-        elif kind in ('s3', 's3_ignores_range'):
-            yield BucketStore('b', FakeS3Client(dict(PAYLOADS), honor_range=(kind == 's3')))
+        elif kind.startswith('s3'):
+            yield BucketStore('b', FakeS3Client(dict(PAYLOADS), **S3_VARIANTS[kind]))
         elif kind == 'redis':
             yield RedisStore(FakeRedis(dict(PAYLOADS)))
-        elif kind in ('http', 'http_ignores_range'):
-            server = FakeHttpServer(dict(PAYLOADS), honor_range=(kind == 'http'))
+        elif kind.startswith('http'):
+            server = FakeHttpServer(dict(PAYLOADS), **HTTP_VARIANTS[kind])
             mp = pytest.MonkeyPatch()
             install_fake_http(mp, server)
             try:
@@ -349,7 +387,7 @@ def sync_store(request):
             yield _fill(RegexRoutingStore(DictStore(), [('.*', KeyTransformer())]))
 
 
-@pytest.mark.parametrize('key,start,end,expected', range_cases())
+@pytest.mark.parametrize('key,start,end,expected', list(range_cases()))
 def test_get_range_conformance(sync_store, key, start, end, expected):
     assert sync_store.get_range(key, start, end) == expected
 
@@ -367,6 +405,12 @@ def test_size_conformance(sync_store):
     assert sync_store.size('empty') == 0
     with pytest.raises(KeyError):
         sync_store.size('missing')
+
+
+def test_get_range_accepts_integer_like_offsets(sync_store):
+    # e.g. numpy/Arrow integers; SQLite in particular cannot bind them as-is
+    assert sync_store.get_range('k', Idx(3), Idx(7)) == DATA[3:7]
+    assert sync_store.get_range('k', Idx(-3)) == DATA[-3:]
 
 
 def test_get_range_rejects_negative_start_with_end(sync_store):
@@ -398,7 +442,8 @@ class _AsyncDictStore(ObjectStore):
 
 @pytest_asyncio.fixture(params=[
     'filesystem', 'hashdir', 'safe_filesystem', 'sqlite', 's3', 's3_ignores_range',
-    'redis', 'http', 'http_ignores_range', 'fanout', 'caching_miss', 'caching_hit',
+    's3_rejects_suffix', 'redis', 'http', 'http_ignores_range', 'http_rejects_suffix',
+    'http_rejects_suffix_no_total', 'fanout', 'caching_miss', 'caching_hit',
     'prefix', 'regex_routing',
 ])
 async def async_store(request):
@@ -413,12 +458,12 @@ async def async_store(request):
         elif kind == 'sqlite':
             async with AsyncSqliteStore(':memory:') as store:
                 yield await _afill(store)
-        elif kind in ('s3', 's3_ignores_range'):
-            yield AsyncBucketStore('b', FakeAsyncS3Client(dict(PAYLOADS), honor_range=(kind == 's3')))
+        elif kind.startswith('s3'):
+            yield AsyncBucketStore('b', FakeAsyncS3Client(dict(PAYLOADS), **S3_VARIANTS[kind]))
         elif kind == 'redis':
             yield AsyncRedisStore(FakeAsyncRedis(dict(PAYLOADS)))
-        elif kind in ('http', 'http_ignores_range'):
-            server = FakeHttpServer(dict(PAYLOADS), honor_range=(kind == 'http'))
+        elif kind.startswith('http'):
+            server = FakeHttpServer(dict(PAYLOADS), **HTTP_VARIANTS[kind])
             mp = pytest.MonkeyPatch()
             install_fake_http(mp, server)
             try:
@@ -438,7 +483,7 @@ async def async_store(request):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('key,start,end,expected', range_cases())
+@pytest.mark.parametrize('key,start,end,expected', list(range_cases()))
 async def test_async_get_range_conformance(async_store, key, start, end, expected):
     assert await async_store.get_range(key, start, end) == expected
 
@@ -450,6 +495,12 @@ async def test_async_get_range_missing_key(async_store, end):
         await async_store.get_range('missing', 0, end)
     with pytest.raises(KeyError):
         await async_store.get_range('missing', -3)
+
+
+@pytest.mark.asyncio
+async def test_async_get_range_accepts_integer_like_offsets(async_store):
+    assert await async_store.get_range('k', Idx(3), Idx(7)) == DATA[3:7]
+    assert await async_store.get_range('k', Idx(-3)) == DATA[-3:]
 
 
 @pytest.mark.asyncio
@@ -497,6 +548,31 @@ def test_s3_empty_range_checks_existence_without_get():
     assert client.calls == [('head_object', 'k')]
 
 
+def test_s3_rejected_suffix_retries_with_explicit_range():
+    client = FakeS3Client(dict(PAYLOADS), reject_suffix=True)
+    assert BucketStore('b', client).get_range('k', -4) == DATA[-4:]
+    assert client.calls == [
+        ('get_object', 'k', 'bytes=-4'), ('head_object', 'k'), ('get_object', 'k', 'bytes=6-9'),
+    ]
+
+
+def test_s3_start_past_end_does_not_retry():
+    client = FakeS3Client(dict(PAYLOADS))
+    assert BucketStore('b', client).get_range('k', 12) == b''
+    assert client.calls == [('get_object', 'k', 'bytes=12-'), ('head_object', 'k')]
+
+
+def test_s3_persistent_invalid_range_raises():
+    client = FakeS3Client(dict(PAYLOADS))
+
+    def always_416(**kwargs):
+        raise botocore.exceptions.ClientError({'Error': {'Code': 'InvalidRange'}}, 'GetObject')
+
+    client.get_object = always_416
+    with pytest.raises(StoreError):
+        BucketStore('b', client).get_range('k', -4)
+
+
 def test_s3_other_errors_propagate():
     client = FakeS3Client(dict(PAYLOADS))
 
@@ -526,10 +602,54 @@ def test_http_size_without_head_content_length(monkeypatch, honor_range):
     assert store.size(URL + 'empty') == 0  # 416 with 'bytes */0'
 
 
+@pytest.mark.parametrize('total_on_416,expected_methods', [
+    (True, ['GET', 'GET']),            # size taken from 'bytes */N'
+    (False, ['GET', 'HEAD', 'GET']),   # size taken from HEAD
+])
+def test_http_rejected_suffix_retries(monkeypatch, total_on_416, expected_methods):
+    server = FakeHttpServer(dict(PAYLOADS), reject_suffix=True, total_on_416=total_on_416)
+    install_fake_http(monkeypatch, server)
+    assert HttpStore().get_range(URL + 'k', -4) == DATA[-4:]
+    assert [m for m, _, _ in server.requests] == expected_methods
+    assert server.requests[-1][2]['Range'] == 'bytes=6-9'
+
+
+def test_http_persistent_416_raises(monkeypatch):
+    monkeypatch.setattr(httpx, 'get', lambda url, headers=None, follow_redirects=True:
+                        FakeResponse(416, headers={'Content-Range': 'bytes */10'}))
+    with pytest.raises(StoreError):
+        HttpStore().get_range(URL + 'k', -4)
+
+
 def test_http_server_error_raises_storeerror(monkeypatch):
     monkeypatch.setattr(httpx, 'get', lambda url, headers=None, follow_redirects=True: FakeResponse(500))
     with pytest.raises(StoreError):
         HttpStore().get_range(URL + 'k', 0, 1)
+
+
+@pytest.mark.parametrize('key', ['d', 'd/x/y'])  # a directory; under a file
+def test_filesystem_non_file_is_missing(key):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store = FilesystemStore(tmpdir)
+        store.put('d/x', DATA)
+        with pytest.raises(KeyError):
+            store.size(key)
+        with pytest.raises(KeyError):
+            store.get_range(key, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('key', ['d', 'd/x/y'])
+async def test_async_filesystem_non_file_is_missing(key):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        import os
+        os.makedirs(f'{tmpdir}/d')
+        store = AsyncFilesystemStore(tmpdir)
+        await store.put('d/x', DATA)
+        with pytest.raises(KeyError):
+            await store.size(key)
+        with pytest.raises(KeyError):
+            await store.get_range(key, 0)
 
 
 def test_caching_store_miss_does_not_populate_cache():
@@ -598,6 +718,13 @@ def test_mediastore_presigned_get_range(monkeypatch, start, end):
     store = _media_store({'presigned_get': URL + 'k'})
     assert store.get_range('k', start, end) == DATA[start:end]
     assert store.size('k') == len(DATA)
+
+
+def test_mediastore_presigned_rejected_suffix(monkeypatch):
+    server = FakeHttpServer(dict(PAYLOADS), reject_suffix=True, total_on_416=False)
+    install_fake_http(monkeypatch, server)
+    store = _media_store({'presigned_get': URL + 'k'})
+    assert store.get_range('k', -4) == DATA[-4:]
 
 
 def test_mediastore_missing_key():

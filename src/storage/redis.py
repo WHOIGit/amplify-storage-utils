@@ -7,7 +7,7 @@ from .object import ObjectStore, check_range, is_empty_range
 def _getrange_args(start, end):
     """ translate get_range arguments to Redis GETRANGE's inclusive offsets.
     Returns None for an empty range. GETRANGE clamps to the value's bounds. """
-    check_range(start, end)
+    start, end = check_range(start, end)
     if is_empty_range(start, end):
         return None
     return start, -1 if end is None else end - 1

@@ -3,7 +3,7 @@ import botocore
 import aiobotocore
 from aiobotocore.session import get_session
 
-from .object import ObjectStore, http_range_header, slice_range
+from .object import ObjectStore, StoreError, explicit_range_header, http_range_header, slice_range
 
 _MISSING_CODES = ('404', 'NoSuchKey', 'NotFound')
 _INVALID_RANGE_CODES = ('416', 'InvalidRange')
@@ -74,14 +74,10 @@ class BucketStore(ObjectStore):
             for obj in page.get('Contents', []):
                 yield obj['Key']
 
-    def get_range(self, key, start, end=None):
-        header = http_range_header(start, end)
-        if header is None:  # empty range: no bytes to fetch, but the key must exist
-            if not self.exists(key):
-                raise KeyError(key)
-            return b''
+    def _get_object_range(self, key, header):
+        """ GET a byte range; returns None if S3 reports the range as not satisfiable """
         try:
-            response = self.s3_client.get_object(
+            return self.s3_client.get_object(
                 Bucket=self.bucket_name,
                 Key=key,
                 Range=header
@@ -90,9 +86,27 @@ class BucketStore(ObjectStore):
             code = _error_code(e)
             if code in _MISSING_CODES:
                 raise KeyError(key) from e
-            if code in _INVALID_RANGE_CODES:  # start at or past end of object
-                return b''
+            if code in _INVALID_RANGE_CODES:
+                return None
             raise
+
+    def get_range(self, key, start, end=None):
+        header = http_range_header(start, end)
+        if header is None:  # empty range: no bytes to fetch, but the key must exist
+            if not self.exists(key):
+                raise KeyError(key)
+            return b''
+        response = self._get_object_range(key, header)
+        if response is None:
+            # not satisfiable: either the range starts past the end of the object
+            # (the result is b''), or the backend rejected the form of the range
+            # (e.g. a suffix range); resolve it against the size and retry once
+            retry_header = explicit_range_header(start, end, self.size(key))
+            if retry_header is None:
+                return b''
+            response = self._get_object_range(key, retry_header)
+            if response is None:
+                raise StoreError(f'range {retry_header} not satisfiable for {key}')
         return _range_body(response, response['Body'].read(), start, end)
 
     def size(self, key):
@@ -170,14 +184,10 @@ class AsyncBucketStore(ObjectStore):
             for obj in page.get('Contents', []):
                 yield obj['Key']
 
-    async def get_range(self, key, start, end=None):
-        header = http_range_header(start, end)
-        if header is None:  # empty range: no bytes to fetch, but the key must exist
-            if not await self.exists(key):
-                raise KeyError(key)
-            return b''
+    async def _get_object_range(self, key, header):
+        """ GET a byte range; returns None if S3 reports the range as not satisfiable """
         try:
-            response = await self.s3_client.get_object(
+            return await self.s3_client.get_object(
                 Bucket=self.bucket_name,
                 Key=key,
                 Range=header
@@ -186,9 +196,27 @@ class AsyncBucketStore(ObjectStore):
             code = _error_code(e)
             if code in _MISSING_CODES:
                 raise KeyError(key) from e
-            if code in _INVALID_RANGE_CODES:  # start at or past end of object
-                return b''
+            if code in _INVALID_RANGE_CODES:
+                return None
             raise
+
+    async def get_range(self, key, start, end=None):
+        header = http_range_header(start, end)
+        if header is None:  # empty range: no bytes to fetch, but the key must exist
+            if not await self.exists(key):
+                raise KeyError(key)
+            return b''
+        response = await self._get_object_range(key, header)
+        if response is None:
+            # not satisfiable: either the range starts past the end of the object
+            # (the result is b''), or the backend rejected the form of the range
+            # (e.g. a suffix range); resolve it against the size and retry once
+            retry_header = explicit_range_header(start, end, await self.size(key))
+            if retry_header is None:
+                return b''
+            response = await self._get_object_range(key, retry_header)
+            if response is None:
+                raise StoreError(f'range {retry_header} not satisfiable for {key}')
         return _range_body(response, await response['Body'].read(), start, end)
 
     async def size(self, key):

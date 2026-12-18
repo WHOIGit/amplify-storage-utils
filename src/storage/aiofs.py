@@ -1,4 +1,5 @@
 import os
+import stat
 
 import aiofiles
 
@@ -6,7 +7,7 @@ from aiofiles import os as aios
 
 from storage.aioutils import AsyncKeyTransformingStore
 from storage.object import ObjectStore, resolve_range
-from storage.fs import hashpath, FilesystemKeyTransformer
+from storage.fs import hashpath, FilesystemKeyTransformer, NOT_AN_OBJECT_ERRORS
 
 
 class AsyncFilesystemStore(ObjectStore):
@@ -48,14 +49,17 @@ class AsyncFilesystemStore(ObjectStore):
                 offset, length = resolve_range(start, end, os.fstat(f.fileno()).st_size)
                 await f.seek(offset)
                 return await f.read(length)
-        except FileNotFoundError:
+        except NOT_AN_OBJECT_ERRORS:
             raise KeyError(key)
 
     async def size(self, key):
         try:
-            return await aios.path.getsize(self._path(key))
-        except FileNotFoundError:
+            st = await aios.stat(self._path(key))
+        except NOT_AN_OBJECT_ERRORS:
             raise KeyError(key)
+        if not stat.S_ISREG(st.st_mode):
+            raise KeyError(key)
+        return st.st_size
 
 
 class AsyncHashdirStore(AsyncFilesystemStore):
