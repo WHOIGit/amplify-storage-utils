@@ -668,6 +668,69 @@ async def test_async_caching_store_miss_does_not_populate_cache():
     assert not await cache.exists('k')
 
 
+@pytest.mark.parametrize('code', ['404', 'NoSuchKey', 'NotFound'])
+def test_s3_exists_missing_codes(code):
+    client = FakeS3Client(dict(PAYLOADS))
+
+    def head_object(**kwargs):
+        raise client._missing('HeadObject', code)
+
+    client.head_object = head_object
+    assert BucketStore('b', client).exists('k') is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('code', ['404', 'NoSuchKey', 'NotFound'])
+async def test_async_s3_exists_missing_codes(code):
+    client = FakeAsyncS3Client(dict(PAYLOADS))
+
+    async def head_object(**kwargs):
+        raise client._missing('HeadObject', code)
+
+    client.head_object = head_object
+    assert await AsyncBucketStore('b', client).exists('k') is False
+
+
+def test_mirroring_store_skips_child_with_directory_at_key():
+    # exists('k') is true on the filesystem child (a directory), but it can't
+    # serve the key; the next child should
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fs = FilesystemStore(tmpdir)
+        fs.put('k/x', b'')
+        store = MirroringStore([fs, _fill(DictStore())])
+        assert store.get_range('k', 0, 3) == b'012'
+        assert store.size('k') == len(DATA)
+
+
+@pytest.mark.asyncio
+async def test_fanout_store_skips_child_with_directory_at_key():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        import os
+        os.makedirs(f'{tmpdir}/k')
+        store = AsyncFanoutStore([AsyncFilesystemStore(tmpdir), await _afill(_AsyncDictStore())])
+        assert await store.get_range('k', 0, 3) == b'012'
+        assert await store.size('k') == len(DATA)
+
+
+def test_caching_store_skips_cache_with_directory_at_key():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cache = FilesystemStore(tmpdir)
+        cache.put('k/x', b'')
+        store = CachingStore(_fill(DictStore()), cache)
+        assert store.get_range('k', 0, 3) == b'012'
+        assert store.size('k') == len(DATA)
+
+
+@pytest.mark.asyncio
+async def test_async_caching_store_skips_cache_with_directory_at_key():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        import os
+        os.makedirs(f'{tmpdir}/k')
+        store = AsyncCachingStore(await _afill(_AsyncDictStore()), AsyncFilesystemStore(tmpdir))
+        assert await store.get_range('k', 0, 3) == b'012'
+        assert await store.size('k') == len(DATA)
+
+
 def test_exception_logging_store_returns_none(caplog):
     store = ExceptionLoggingStore(DictStore())
     with caplog.at_level(logging.ERROR):

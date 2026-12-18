@@ -54,8 +54,7 @@ class BucketStore(ObjectStore):
             )
             return True
         except botocore.exceptions.ClientError as e:
-            error_code = e.response['Error']['Code']
-            if error_code == '404' or error_code == 'NoSuchKey':
+            if _error_code(e) in _MISSING_CODES:
                 return False
             else:
                 raise
@@ -165,8 +164,7 @@ class AsyncBucketStore(ObjectStore):
             )
             return True
         except botocore.exceptions.ClientError as e:
-            error_code = e.response['Error']['Code']
-            if error_code == '404' or error_code == 'NoSuchKey':
+            if _error_code(e) in _MISSING_CODES:
                 return False
             else:
                 raise

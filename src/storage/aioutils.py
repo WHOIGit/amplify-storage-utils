@@ -73,15 +73,21 @@ class AsyncFanoutStore(ObjectStore):
             yield key
 
     async def get_range(self, key, start, end=None):
+        # try each child rather than gating on exists(), which can be true
+        # for keys a child can't read (e.g. a directory on a filesystem store)
         for child in self.children:
-            if await child.exists(key):
+            try:
                 return await child.get_range(key, start, end)
+            except KeyError:
+                continue
         raise KeyError(key)
 
     async def size(self, key):
         for child in self.children:
-            if await child.exists(key):
+            try:
                 return await child.size(key)
+            except KeyError:
+                continue
         raise KeyError(key)
 
 
@@ -136,14 +142,16 @@ class AsyncCachingStore(ObjectStore):
     async def get_range(self, key, start, end=None):
         # a cache miss reads the range from the main store without populating
         # the cache; only full get() calls populate it
-        if await self.cache_store.exists(key):
+        try:
             return await self.cache_store.get_range(key, start, end)
-        return await self.main_store.get_range(key, start, end)
+        except KeyError:
+            return await self.main_store.get_range(key, start, end)
 
     async def size(self, key):
-        if await self.cache_store.exists(key):
+        try:
             return await self.cache_store.size(key)
-        return await self.main_store.size(key)
+        except KeyError:
+            return await self.main_store.size(key)
 
     async def clear(self, key=None):
         if key is None:
