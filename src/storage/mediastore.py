@@ -1,7 +1,10 @@
 import httpx
 import base64
 from typing import Optional
-from storage.object import ObjectStore
+from storage.object import ObjectStore, http_range_header, slice_range
+from storage.http import (
+    get_range_with_retry, range_headers, size_probe_response_size, SIZE_PROBE_HEADERS,
+)
 
 class MediaStore(ObjectStore):
     """
@@ -65,15 +68,22 @@ class MediaStore(ObjectStore):
                 raise RuntimeError("No stores available")
             self.store_config = stores[0]
 
-    def get(self, key) -> bytearray:
-        """Get object data by key (pid)"""
+    def _download_info(self, key) -> dict:
+        """Ask the API how to download an object: inline base64 or a presigned URL"""
         response = self._session.get(f"{self.base_url}/api/download/{key}")
         response.raise_for_status()
-        
+
         data = response.json()
         if data.get("error"):
             raise KeyError(f"Failed to get object: {data['error']}")
-            
+        if not data.get("base64") and not data.get("presigned_get"):
+            raise RuntimeError("No data returned from API")
+        return data
+
+    def get(self, key) -> bytearray:
+        """Get object data by key (pid)"""
+        data = self._download_info(key)
+
         # Handle either base64 or presigned URL
         if data.get("base64"):
             return bytearray(base64.b64decode(data["base64"]))
@@ -81,8 +91,33 @@ class MediaStore(ObjectStore):
             download_response = httpx.get(data["presigned_get"], follow_redirects=True)
             download_response.raise_for_status()
             return bytearray(download_response.content)
-        else:
-            raise RuntimeError("No data returned from API")
+
+    def get_range(self, key, start, end=None) -> bytes:
+        """Get a byte range of an object. Inline (base64) objects are sliced;
+        objects with a presigned URL are fetched with a ranged GET."""
+        header = http_range_header(start, end)
+        data = self._download_info(key)
+        if data.get("base64"):
+            return bytes(slice_range(base64.b64decode(data["base64"]), start, end))
+        if header is None:  # empty range
+            return b''
+        url = data["presigned_get"]
+        return get_range_with_retry(
+            lambda h: httpx.get(url, headers=range_headers(h), follow_redirects=True),
+            lambda: self._presigned_size(url, key),
+            key, header, start, end,
+        )
+
+    def _presigned_size(self, url, key) -> int:
+        # a presigned GET URL cannot be used for HEAD, so probe with a one-byte range
+        response = httpx.get(url, headers=SIZE_PROBE_HEADERS, follow_redirects=True)
+        return size_probe_response_size(response, key)
+
+    def size(self, key) -> int:
+        data = self._download_info(key)
+        if data.get("base64"):
+            return len(base64.b64decode(data["base64"]))
+        return self._presigned_size(data["presigned_get"], key)
 
     def put(self, key: str, data: bytearray):
         """Store object data with given key (pid)"""

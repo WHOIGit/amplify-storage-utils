@@ -1,9 +1,26 @@
 import os
+import stat
 import hashlib
 import base64
 import re
 
-from storage.object import ObjectStore
+from storage.object import ObjectStore, resolve_range
+
+
+# errors meaning a key's path is not an object: absent, a directory, or under a
+# path component that is a file rather than a directory
+NOT_AN_OBJECT_ERRORS = (FileNotFoundError, IsADirectoryError, NotADirectoryError)
+
+
+def regular_file_size(path, key):
+    """ size of the regular file at path; KeyError if it is missing or not a file """
+    try:
+        st = os.stat(path)
+    except NOT_AN_OBJECT_ERRORS:
+        raise KeyError(key)
+    if not stat.S_ISREG(st.st_mode):
+        raise KeyError(key)
+    return st.st_size
 from storage.utils import KeyTransformingStore, KeyTransformer
 
 
@@ -41,6 +58,18 @@ class FilesystemStore(ObjectStore):
         for dirpath, dirnames, filenames in os.walk(self.root_path):
             for filename in filenames:
                 yield os.path.relpath(os.path.join(dirpath, filename), self.root_path)
+
+    def get_range(self, key, start, end=None):
+        try:
+            with open(self._path(key), 'rb') as f:
+                offset, length = resolve_range(start, end, os.fstat(f.fileno()).st_size)
+                f.seek(offset)
+                return f.read(length)
+        except NOT_AN_OBJECT_ERRORS:
+            raise KeyError(key)
+
+    def size(self, key):
+        return regular_file_size(self._path(key), key)
 
 
 def hashpath(key, width=2, depth=3):

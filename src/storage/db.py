@@ -1,6 +1,19 @@
 import sqlite3
 
-from .object import ObjectStore
+from .object import ObjectStore, check_range
+
+
+def _range_query(start, end):
+    """ build a SQLite query and parameters for get_range semantics.
+    SQLite's substr() works on BLOBs, is 1-based, accepts a negative start
+    for suffixes, and clamps to the bounds of the data. It returns NULL for an
+    empty BLOB, hence the coalesce. """
+    start, end = check_range(start, end)
+    if start < 0:
+        return "SELECT coalesce(substr(data, ?), x'') FROM objects WHERE key = ?", (start,)
+    if end is None:
+        return "SELECT coalesce(substr(data, ?), x'') FROM objects WHERE key = ?", (start + 1,)
+    return "SELECT coalesce(substr(data, ?, ?), x'') FROM objects WHERE key = ?", (start + 1, max(end - start, 0))
 
 
 class SqliteStore(ObjectStore):
@@ -46,3 +59,16 @@ class SqliteStore(ObjectStore):
         # SqliteStore ignores kwargs - returns all keys
         cursor = self.conn.execute('SELECT key FROM objects')
         return [row[0] for row in cursor.fetchall()]
+
+    def get_range(self, key, start, end=None):
+        query, params = _range_query(start, end)
+        row = self.conn.execute(query, params + (key,)).fetchone()
+        if row is None:
+            raise KeyError(key)
+        return row[0]
+
+    def size(self, key):
+        row = self.conn.execute('SELECT length(data) FROM objects WHERE key = ?', (key,)).fetchone()
+        if row is None:
+            raise KeyError(key)
+        return row[0]

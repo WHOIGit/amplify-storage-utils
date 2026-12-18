@@ -1,6 +1,6 @@
 from zipfile import ZipFile
 
-from storage.object import ObjectStore
+from storage.object import ObjectStore, resolve_range
 
 class ZipStore(ObjectStore):
     """
@@ -36,3 +36,15 @@ class ZipStore(ObjectStore):
     
     def keys(self, **kwargs):
         return self.zipfile.namelist()
+
+    def get_range(self, key, start, end=None):
+        # for stored entries this is a true seek; for compressed entries,
+        # seeking decompresses from the start of the entry up to the offset
+        info = self.zipfile.getinfo(key)  # raises KeyError if missing
+        offset, length = resolve_range(start, end, info.file_size)
+        with self.zipfile.open(info) as f:
+            f.seek(offset)
+            return f.read(length)
+
+    def size(self, key):
+        return self.zipfile.getinfo(key).file_size

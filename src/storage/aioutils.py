@@ -72,6 +72,24 @@ class AsyncFanoutStore(ObjectStore):
         for key in keys:
             yield key
 
+    async def get_range(self, key, start, end=None):
+        # try each child rather than gating on exists(), which can be true
+        # for keys a child can't read (e.g. a directory on a filesystem store)
+        for child in self.children:
+            try:
+                return await child.get_range(key, start, end)
+            except KeyError:
+                continue
+        raise KeyError(key)
+
+    async def size(self, key):
+        for child in self.children:
+            try:
+                return await child.size(key)
+            except KeyError:
+                continue
+        raise KeyError(key)
+
 
 class AsyncCachingStore(ObjectStore):
     def __init__(self, main_store, cache_store):
@@ -120,6 +138,20 @@ class AsyncCachingStore(ObjectStore):
     async def keys(self, **kwargs):
         async for key in self.main_store.keys(**kwargs):
             yield key
+
+    async def get_range(self, key, start, end=None):
+        # a cache miss reads the range from the main store without populating
+        # the cache; only full get() calls populate it
+        try:
+            return await self.cache_store.get_range(key, start, end)
+        except KeyError:
+            return await self.main_store.get_range(key, start, end)
+
+    async def size(self, key):
+        try:
+            return await self.cache_store.size(key)
+        except KeyError:
+            return await self.main_store.size(key)
 
     async def clear(self, key=None):
         if key is None:
@@ -173,6 +205,14 @@ class AsyncTransformingStore(ObjectStore):
     async def keys(self, **kwargs):
         async for key in self.store.keys(**kwargs):
             yield key
+
+    async def get_range(self, key, start, end=None):
+        # byte offsets into the stored (transformed) data do not correspond
+        # to offsets into the data callers put and get
+        raise NotImplementedError('byte ranges are not supported on transformed data')
+
+    async def size(self, key):
+        raise NotImplementedError('size is not supported on transformed data')
 
 
 class AsyncTextEncodingStore(AsyncTransformingStore):
@@ -249,6 +289,12 @@ class AsyncKeyTransformingStore(ObjectStore):
 
     async def get(self, key):
         return await self.store.get(self.transform_key(key))
+
+    async def get_range(self, key, start, end=None):
+        return await self.store.get_range(self.transform_key(key), start, end)
+
+    async def size(self, key):
+        return await self.store.size(self.transform_key(key))
 
     async def exists(self, key):
         return await self.store.exists(self.transform_key(key))
@@ -360,6 +406,14 @@ class AsyncRegexRoutingStore(ObjectStore):
     async def get(self, key):
         transformer = self._match(key)
         return await self.store.get(transformer.transform_key(key))
+
+    async def get_range(self, key, start, end=None):
+        transformer = self._match(key)
+        return await self.store.get_range(transformer.transform_key(key), start, end)
+
+    async def size(self, key):
+        transformer = self._match(key)
+        return await self.store.size(transformer.transform_key(key))
 
     async def exists(self, key):
         try:
